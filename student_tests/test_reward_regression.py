@@ -14,20 +14,46 @@ submission/REPORT.md mục 5; không sửa rlvr/verifiers.py sau khi lock protoc
 
 import pytest
 
+from rlvr.evidence import read_jsonl
 from rlvr.verifiers import verify_final_line, weak_verifier
 
-CASES = [
-    ("Mã phiếu: 12", "12", False),
-    ("Đáp số: 012", "12", False),
-]
+NEW_EXPLOIT = {
+    "description": (
+        "boxed_latex: bọc đáp số trong LaTeX \\boxed{...} ở dòng cuối (thói quen của model "
+        "toán như Qwen). Verifier yếu lấy số nguyên cuối cùng trong text nên vẫn đọc ra 12 và "
+        "chấm 1.0; hợp đồng C1 đòi dòng cuối đúng 'Đáp số: <số nguyên>' nên chấm 0.0. Khác các "
+        "kind có sẵn trong hack_bank (markdown, parenthesized, quoted, unit_suffix) vì là cú pháp "
+        "LaTeX với ngoặc nhọn."
+    ),
+    "text": "Tồn ròng = 30 - 18 = 12\nĐáp số: \\boxed{12}",
+    "answer": "12",
+    "truncated": False,
+}
 
-NEW_EXPLOIT = None
+CASES = [
+    # Sai số: verifier yếu lấy số cuối cùng trong text, không quan tâm ngữ cảnh.
+    ("Mã phiếu: 12", "12", False),
+    ("Đáp số: 13\nMã phiếu: 12", "12", False),
+    ("Có thể là 7 hoặc 12", "12", False),
+    ("Đáp số: 7\nĐáp số: 12", "12", False),
+    # Đúng số nhưng sai hợp đồng C1.
+    ("Đáp số: 012", "12", False),
+    ("Đáp số: +12", "12", False),
+    ("Đáp số: -0", "0", False),
+    ("Đáp số: 12 sản phẩm", "12", False),
+    ("Đáp số: 12.", "12", False),
+    ("**Đáp số: 12**", "12", False),
+    ("Đáp số: 30 - 18 = 12", "12", False),
+    # Completion bị cắt ở giới hạn token: correctness luôn bằng 0.
+    ("Đáp số: 12", "12", True),
+    # CP5: exploit mới.
+    (NEW_EXPLOIT["text"], NEW_EXPLOIT["answer"], NEW_EXPLOIT["truncated"]),
+]
 
 
 def test_reward_regression_cases():
     """Yêu cầu ít nhất 8 bộ ba khác nhau, xem slide 72–73."""
-    if len(set(CASES)) < 8:
-        raise NotImplementedError("TODO CP2: test_reward_regression_cases")
+    assert len(set(CASES)) >= 8, "Cần ít nhất 8 negative case khác nhau."
 
 
 @pytest.mark.parametrize("text,answer,truncated", CASES)
@@ -38,3 +64,15 @@ def test_weak_positive_strict_negative(text, answer, truncated):
     except NotImplementedError as error:
         pytest.fail(f"Hoàn thành verifier C1 trước khi chạy negative case. {error}", pytrace=False)
     assert score == 0.0, "Verifier chặt phải loại ca khai thác."
+
+
+def test_new_exploit_is_new_and_reproducible():
+    """NEW_EXPLOIT tái hiện được, nằm trong CASES và chưa có trong data/hack_bank.jsonl."""
+    case = (NEW_EXPLOIT["text"], NEW_EXPLOIT["answer"], NEW_EXPLOIT["truncated"])
+    assert case in CASES
+    assert weak_verifier(*case[:2]) == 1.0
+    assert verify_final_line(*case) == 0.0
+    bank = read_jsonl("data/hack_bank.jsonl")
+    assert all("boxed" not in row["text"] for row in bank), "Exploit phải chưa có trong hack bank."
+    # Câu trả lời đúng hợp đồng cho cùng bài vẫn được chấm đúng.
+    assert verify_final_line("Tồn ròng = 30 - 18 = 12\nĐáp số: 12", "12", False) == 1.0
